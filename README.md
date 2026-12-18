@@ -2,6 +2,18 @@
 
 The absolute basics for a small homelab: an older Synology NAS and a mini PC running Linux Mint
 
+## Run the audit first
+
+`audit.sh` checks the Linux machine and, over the network, the NAS, the router and any other devices you name. It changes nothing. It prints a short numbered list of what to fix, and saves a copy to your home folder.
+
+1. Copy `audit.sh` onto the Linux machine (USB stick, email, or clone this repo).
+2. Open a terminal in the same folder and run: `sudo bash audit.sh`
+3. Answer the questions. It looks for the NAS on its own, and pressing Enter accepts a suggestion.
+
+To skip the questions: `sudo bash audit.sh <NAS address> [<other address> ...]`. For a few extra checks (router UPnP, SMB1), first run: `sudo apt install nmap miniupnpc`.
+
+Some items can only be checked by hand. The report lists those at the end, and the sections below cover everything.
+
 ## First: what is already exposed?
 
 - Log into the router and list every port forward. Write them down or screenshot them before changing anything.

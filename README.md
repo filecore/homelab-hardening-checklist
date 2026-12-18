@@ -4,11 +4,14 @@ The absolute basics for a small homelab: an older Synology NAS and a mini PC run
 
 ## Run the audit first
 
-`audit.sh` checks the Linux machine and, over the network, the NAS, the router and any other devices you name. It changes nothing. It prints a short numbered list of what to fix, and saves a copy to your home folder.
+`audit.sh` checks the Linux machine and, over the network, the NAS, the router and any other devices you name. It works on Debian, Ubuntu, Linux Mint and similar systems. It prints a short numbered list of what to fix. Each item gives the menu route and, where it is safe, the terminal command (in blue). It saves a copy of the report to your home folder.
 
 1. Copy `audit.sh` onto the Linux machine (USB stick, email, or clone this repo).
 2. Open a terminal in the same folder and run: `sudo bash audit.sh`
 3. Answer the questions. It looks for the NAS on its own, and pressing Enter accepts a suggestion.
+4. At the end it offers to run the fixes for you, one at a time. You see each command first. Type `y` to run it, or press Enter to skip. Nothing changes unless you say yes. Afterwards it can check again to confirm.
+
+The firewall fix allows your home network (and Docker and VPN traffic) before it switches the firewall on. The SSH fixes are only offered once a login key is set up. If you are connected over SSH, risky fixes ask you to type `yes` in full.
 
 To skip the questions: `sudo bash audit.sh <NAS address> [<other address> ...]`. For a few extra checks (router UPnP, SMB1), first run: `sudo apt install nmap miniupnpc`.
 

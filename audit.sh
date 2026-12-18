@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Homelab security audit for a Linux Mint (or Ubuntu/Debian) machine.
+# Homelab security audit for a Debian-family Linux machine (Debian, Ubuntu,
+# Linux Mint and similar).
 #
-# Read-only: it looks, it never changes anything.
-# Prints a short numbered list of what is missing or misconfigured, and
-# saves a copy of the report to your home folder.
+# Looks first, changes nothing on its own. Prints a short numbered list of
+# what is missing or misconfigured, each with the menu route and, where it
+# is safe, the terminal command. At the end it offers to run those commands
+# one by one: you see each command first and choose y or Enter (skip).
+# A copy of the report is saved to your home folder.
 #
 # Usage:
 #   sudo bash audit.sh
 #       Asks which other devices to check (NAS, router, others), then runs.
 #   sudo bash audit.sh NAS_ADDRESS [OTHER_ADDRESS ...]
-#       No questions: checks this machine, the NAS, and any other addresses.
+#       Skips those questions: checks this machine, the NAS, and the others.
 #
 # Optional extras for a few more checks: sudo apt install nmap miniupnpc
 
@@ -22,17 +25,24 @@ if [ "$(id -u)" -ne 0 ]; then
   exec sudo bash "$0" "$@"
 fi
 
-FIXES=()
-CHECKS=()
+# Findings. Parallel arrays, one entry per finding.
+I_LEVEL=()   # fix | check
+I_TEXT=()    # first line = the finding; further lines = list items
+I_HINT=()    # menu route / what to do
+I_CMD=()     # terminal commands, one per line, run as root ("" = none)
+I_WARN=()    # shown before running; over SSH the user must type "yes"
+I_FLAGS=()   # words: last (run after the others), norun (show only)
 PASSED=0
 MISSING_TOOLS=()
 NAS=""
 DEVICES=()   # entries: "address|label"
 
-fix()   { FIXES+=("$1|$2"); }
-check() { CHECKS+=("$1|$2"); }
+add()   { I_LEVEL+=("$1"); I_TEXT+=("$2"); I_HINT+=("$3"); I_CMD+=("${4:-}"); I_WARN+=("${5:-}"); I_FLAGS+=("${6:-}"); }
+fix()   { add fix "$@"; }
+check() { add check "$@"; }
 ok()    { PASSED=$((PASSED + 1)); }
 have()  { command -v "$1" >/dev/null 2>&1; }
+bullets() { sed 's/^/- /'; }
 service_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
 pkg_installed()  { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 
@@ -43,6 +53,30 @@ reachable()  {
   ping -c1 -W2 "$1" >/dev/null 2>&1 || tcp_open "$1" 80 2 || tcp_open "$1" 443 2 \
     || tcp_open "$1" 5000 2 || tcp_open "$1" 5001 2 || tcp_open "$1" 22 2
 }
+
+# --------------------------------------------- are we connected over SSH?
+# sudo drops SSH_CONNECTION, so walk up the process tree to find sshd, then
+# ask ss which address that connection comes from.
+SSH_CLIENT_IP=""
+SSH_SERVER_PORT=""
+OVER_SSH=0
+p=$$
+while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+  case "$(cat "/proc/$p/comm" 2>/dev/null)" in
+    sshd|sshd-session)
+      OVER_SSH=1
+      conn=$(ss -Htnp 2>/dev/null | grep "pid=$p," | head -1)
+      if [ -n "$conn" ]; then
+        local_addr=$(awk '{ print $4 }' <<<"$conn"); peer=$(awk '{ print $5 }' <<<"$conn")
+        SSH_SERVER_PORT="${local_addr##*:}"
+        peer="${peer%:*}"; peer="${peer#[}"; peer="${peer%]}"; peer="${peer#::ffff:}"
+        valid_addr "$peer" && SSH_CLIENT_IP="$peer"
+        break
+      fi
+      ;;
+  esac
+  p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+done
 
 # Look for a Synology on the local /24: anything answering on DSM's ports
 # whose web page mentions Synology/DSM.
@@ -94,9 +128,10 @@ ask_addr() {
 guide() {
   local found first addr gw reply
   echo
-  echo "This checks this computer for common security gaps. It changes nothing."
-  echo "It can also check your NAS and other devices over the network."
-  echo "A few quick questions first. Press Enter to accept a suggestion."
+  echo "This checks this computer for common security gaps. It changes nothing"
+  echo "unless you say so at the end. It can also check your NAS and other"
+  echo "devices over the network. A few quick questions first."
+  echo "Press Enter to accept a suggestion."
   echo
   echo "STEP 1 of 2: your Synology NAS"
   echo "  Looking for it on the network (a few seconds)..."
@@ -133,7 +168,14 @@ guide() {
   echo
 }
 
-if [ "$#" -gt 0 ]; then
+if [ "${AUDIT_RERUN:-0}" = "1" ]; then
+  # Re-run after fixes: reuse the targets from the first run.
+  NAS="${AUDIT_NAS:-}"
+  [ -n "$NAS" ] && ! valid_addr "$NAS" && NAS=""
+  for d in ${AUDIT_DEVICES:-}; do
+    valid_addr "${d%%|*}" && DEVICES+=("$d")
+  done
+elif [ "$#" -gt 0 ]; then
   for a in "$@"; do
     if ! valid_addr "$a"; then
       echo "That does not look like an address: $a"
@@ -159,13 +201,33 @@ container_match() { [ -n "$CONTAINERS" ] && grep -Eiq "$1" <<<"$CONTAINERS"; }
 UFW_ACTIVE=0
 if have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then UFW_ACTIVE=1; fi
 
+# What system is this, and which desktop tools does it have? Hints name a
+# GUI tool only when it is installed; otherwise they stay generic.
+OS_PRETTY="Linux"; OS_NAME="Linux"; codename=""
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  OS_PRETTY="${PRETTY_NAME:-Linux}"; OS_NAME="${NAME:-Linux}"
+  codename="${UBUNTU_CODENAME:-${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}}"
+fi
+first_tool() {   # args: "command:Label" ...; prints the label of the first installed one
+  local pair
+  for pair in "$@"; do have "${pair%%:*}" && { printf '%s' "${pair#*:}"; return; }; done
+}
+UPDATER=$(first_tool "mintupdate:Update Manager" "update-manager:Software Updater" \
+                     "gnome-software:Software" "plasma-discover:Discover")
+STORE=$(first_tool "mintinstall:Software Manager" "gnome-software:Software" \
+                   "plasma-discover:Discover" "synaptic:Synaptic")
+install_hint() {   # $1 package names
+  if [ -n "$STORE" ]; then echo "Install $1 from $STORE."; else echo "Install the package(s): $1."; fi
+}
+
+SSH_WARN="You are connected over SSH: keep this window open, and check that a new SSH login works before you close it."
+
 echo "Checking, this takes a few seconds..."
 
 # ---------------------------------------------------------------- OS support
 if [ -r /etc/os-release ]; then
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  codename="${UBUNTU_CODENAME:-${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}}"
   case "$codename" in
     trusty)   eol=2019-04 ;;
     xenial)   eol=2021-04 ;;
@@ -183,33 +245,47 @@ if [ -r /etc/os-release ]; then
   esac
   now=$(date +%Y-%m)
   soon=$(date -d '+6 months' +%Y-%m)
+  upgrade_cmd=""
+  if have mintupgrade; then upgrade_cmd="mintupgrade"
+  elif have do-release-upgrade; then upgrade_cmd="do-release-upgrade"
+  fi
   if [ -z "$eol" ]; then
-    check "Could not tell whether ${PRETTY_NAME:-this OS} still gets security fixes." \
-          "Check the release is still supported at linuxmint.com."
+    check "Could not tell whether $OS_PRETTY still gets security fixes." \
+          "Check on the $OS_NAME website that this release is still supported."
   elif [[ ! "$eol" > "$now" ]]; then
-    fix "${PRETTY_NAME:-This OS} no longer gets security fixes (support ended $eol)." \
-        "Upgrade to a current Linux Mint release. Back up first."
+    fix "$OS_PRETTY no longer gets security fixes (support ended $eol)." \
+        "Upgrade to a current $OS_NAME release. Back up first, and follow the official $OS_NAME upgrade guide." \
+        "$upgrade_cmd" "" "norun"
   elif [[ ! "$eol" > "$soon" ]]; then
-    check "${PRETTY_NAME:-This OS} stops getting security fixes in $eol." \
-          "Plan the upgrade to the next Linux Mint release."
+    check "$OS_PRETTY stops getting security fixes in $eol." \
+          "Plan the upgrade to the next $OS_NAME release." \
+          "$upgrade_cmd" "" "norun"
   else
     ok
   fi
 fi
 
 # ------------------------------------------------------------------- Updates
+UPDATE_WARN=""
+[ "$OVER_SSH" -eq 1 ] && UPDATE_WARN="You are connected over SSH. If the connection drops during the update, the update can break. Safer: run this at the machine itself."
+
 if have apt-get; then
   # Newest of: apt's success stamp, or any downloaded package index.
   last=$(stat -c %Y /var/lib/apt/periodic/update-success-stamp /var/lib/apt/lists/*Release 2>/dev/null \
     | sort -n | tail -1)
   last="${last:-0}"
   age_days=$(( ($(date +%s) - last) / 86400 ))
+  if [ -n "$UPDATER" ]; then
+    refresh_hint="Open $UPDATER and check for updates. Then turn on automatic updates (item below)."
+    install_upd_hint="Install them in $UPDATER."
+  else
+    refresh_hint="Check for updates with the command below. Then turn on automatic updates (item below)."
+    install_upd_hint="Install them with the commands below."
+  fi
   if [ "$last" -eq 0 ]; then
-    fix "This computer has never checked for updates." \
-        "Open Update Manager and click Refresh, then turn on automatic updates (item below)."
+    fix "This computer has never checked for updates." "$refresh_hint" "apt update"
   elif [ "$age_days" -gt 7 ]; then
-    fix "The list of available updates was last refreshed $age_days days ago." \
-        "Open Update Manager and click Refresh, then turn on automatic updates (item below)."
+    fix "The list of available updates was last refreshed $age_days days ago." "$refresh_hint" "apt update"
   else
     ok
   fi
@@ -219,18 +295,23 @@ if have apt-get; then
   sec=$(grep '^Inst ' <<<"$sim" | grep -ci 'security')
   if [ "$sec" -gt 0 ]; then
     fix "$sec security updates are waiting to be installed ($total updates in total)." \
-        "Install them in Update Manager, or run: sudo apt update && sudo apt upgrade"
+        "$install_upd_hint" \
+        "apt update"$'\n'"apt -y upgrade" "$UPDATE_WARN"
   elif [ "$total" -gt 0 ]; then
     check "$total updates are waiting to be installed." \
-          "Install them in Update Manager when convenient."
+          "$install_upd_hint" \
+          "apt update"$'\n'"apt -y upgrade" "$UPDATE_WARN"
   else
     ok
   fi
 fi
 
 if [ -f /var/run/reboot-required ]; then
+  reboot_warn="The computer restarts straight away and this script stops."
+  [ "$OVER_SSH" -eq 1 ] && reboot_warn="$reboot_warn You will be disconnected. Reconnect in a few minutes."
   fix "The computer needs a restart to finish installing updates." \
-      "Restart it."
+      "Restart it." \
+      "reboot" "$reboot_warn" "last"
 else
   ok
 fi
@@ -246,23 +327,83 @@ if pkg_installed unattended-upgrades \
 fi
 if [ "$auto" -eq 1 ]; then
   ok
-else
+elif have mintupdate-automation; then
   fix "Updates are not installed automatically." \
-      "Update Manager > Edit > Preferences > Automation > turn on automatic updates."
+      "Update Manager > Edit > Preferences > Automation > turn on automatic updates." \
+      "mintupdate-automation upgrade enable"
+else
+  if [ "$UPDATER" = "Software Updater" ]; then
+    auto_hint="Software Updater > Settings > Updates > security updates: Download and install automatically."
+  else
+    auto_hint="Switch on automatic security updates (the unattended-upgrades package)."
+  fi
+  fix "Updates are not installed automatically." \
+      "$auto_hint" \
+      "apt -y install unattended-upgrades"$'\n'"echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections"$'\n'"dpkg-reconfigure -f noninteractive unattended-upgrades"
 fi
 
 # ------------------------------------------------------------------ Firewall
+# Build ufw commands that keep everything in use working: the home network,
+# Docker networks (a VPN in a container reaches this machine from there),
+# VPN interfaces, web/VPN ports served directly, and this SSH session.
+lan_subnets() {
+  ip -4 route show proto kernel scope link 2>/dev/null \
+    | awk '$2 == "dev" && $3 !~ /^(docker|br-|veth|virbr|wg|tailscale|lo|zt|tun)/ { print $1 }' | sort -u
+}
+fw_cmds() {
+  local c s i port lans
+  lans=$(lan_subnets)
+  [ -z "$lans" ] && return 1
+  c="ufw default deny incoming"$'\n'"ufw default allow outgoing"
+  for s in $lans; do c+=$'\n'"ufw allow from $s"; done
+  [ "$DOCKER" -eq 1 ] && c+=$'\n'"ufw allow from 172.16.0.0/12"
+  for i in $(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{ sub(/@.*/, "", $2); print $2 }'); do
+    c+=$'\n'"ufw allow in on $i"
+  done
+  ip link show tailscale0 >/dev/null 2>&1 && c+=$'\n'"ufw allow in on tailscale0"
+  for port in $(ss -Htlnp 2>/dev/null | grep -v docker-proxy | awk '{ print $4 }' \
+                | grep -vE '^(127\.|\[::1\])' | grep -oE '[0-9]+$' | grep -xE '80|443' | sort -u); do
+    c+=$'\n'"ufw allow $port/tcp"
+  done
+  if have wg; then
+    for port in $(wg show all listen-port 2>/dev/null | awk '{ print $2 }' | sort -u); do
+      c+=$'\n'"ufw allow $port/udp"
+    done
+  fi
+  if [ -n "$SSH_CLIENT_IP" ] && [ -n "$SSH_SERVER_PORT" ]; then
+    c+=$'\n'"ufw allow from $SSH_CLIENT_IP to any port $SSH_SERVER_PORT proto tcp"
+  fi
+  c+=$'\n'"ufw --force enable"
+  printf '%s' "$c"
+}
+fw_warn="Devices on your home network ($(lan_subnets | paste -sd' ' -)) can still connect. Connections from anywhere else are blocked. If something stops working, run: sudo ufw disable"
+[ "$OVER_SSH" -eq 1 ] && fw_warn="$fw_warn. $SSH_WARN"
+
+if have gufw; then
+  fw_on_hint="Switch it on in Firewall Configuration (gufw), allowing your home network first."
+  fw_deny_hint="Firewall Configuration (gufw) > Incoming: Deny, after allowing your home network."
+else
+  fw_on_hint="Allow your home network first, then switch the firewall on (commands below)."
+  fw_deny_hint="Allow your home network first, then set incoming connections to deny (commands below)."
+fi
 if ! have ufw; then
   fix "No firewall (ufw) is installed." \
-      "Run: sudo apt install ufw gufw, then switch it on in Firewall Configuration."
+      "$(install_hint ufw) Then run this again." \
+      "apt -y install ufw"
 elif [ "$UFW_ACTIVE" -eq 0 ]; then
-  fix "The firewall is switched off." \
-      "Switch it on in Firewall Configuration (gufw). If you connect over SSH, allow SSH first."
+  if cmds=$(fw_cmds); then
+    fix "The firewall is switched off." "$fw_on_hint" "$cmds" "$fw_warn"
+  else
+    fix "The firewall is switched off." "$fw_on_hint"
+  fi
 elif ufw status verbose 2>/dev/null | grep -Eq '(deny|reject) \(incoming\)'; then
   ok
 else
-  fix "The firewall is on but lets everything in by default." \
-      "Run: sudo ufw default deny incoming"
+  if cmds=$(fw_cmds); then
+    fix "The firewall is on but lets everything in by default." "$fw_deny_hint" "$cmds" "$fw_warn"
+  else
+    fix "The firewall is on but lets everything in by default." "$fw_deny_hint"
+  fi
 fi
 
 # ----------------------------------------------------------------------- SSH
@@ -274,9 +415,30 @@ if have sshd && { service_active ssh || service_active sshd; }; then
   else
     val() { awk -v k="$1" '$1 == k { print $2; exit }' <<<"$cfg"; }
 
+    # Settings go into a drop-in file, which wins over sshd_config.
+    dropins=0
+    grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d' /etc/ssh/sshd_config 2>/dev/null && dropins=1
+    has_keys=0
+    for h in /root /home/*; do [ -s "$h/.ssh/authorized_keys" ] && has_keys=1; done
+    ssh_cmd() {   # $1 setting line, $2 drop-in file name
+      local f="/etc/ssh/sshd_config.d/$2"
+      printf '%s' "echo $1 > $f"$'\n'"sshd -t || { rm -f $f; exit 1; }"$'\n'"systemctl try-reload-or-restart ssh || systemctl try-reload-or-restart sshd"
+    }
+    ssh_warn="Existing sessions stay open."
+    [ "$OVER_SSH" -eq 1 ] && ssh_warn="$SSH_WARN"
+    nokey_hint="First set up key login: on your other computer run 'ssh-keygen', then 'ssh-copy-id YOURNAME@this-computer'. Then run this again."
+
     if [ "$(val passwordauthentication)" = "yes" ]; then
-      fix "SSH accepts passwords (it should accept keys only)." \
-          "Once key login works, set 'PasswordAuthentication no' in /etc/ssh/sshd_config."
+      if [ "$has_keys" -eq 0 ]; then
+        fix "SSH accepts passwords, and no login key is set up yet." "$nokey_hint"
+      elif [ "$dropins" -eq 1 ]; then
+        fix "SSH accepts passwords (it should accept keys only)." \
+            "Set 'PasswordAuthentication no' in /etc/ssh/sshd_config." \
+            "$(ssh_cmd "PasswordAuthentication no" 00-audit-no-passwords.conf)" "$ssh_warn"
+      else
+        fix "SSH accepts passwords (it should accept keys only)." \
+            "Set 'PasswordAuthentication no' in /etc/ssh/sshd_config, then restart SSH."
+      fi
     else
       ok
     fi
@@ -284,15 +446,30 @@ if have sshd && { service_active ssh || service_active sshd; }; then
     kbd=$(val kbdinteractiveauthentication)
     [ -z "$kbd" ] && kbd=$(val challengeresponseauthentication)
     if [ "$kbd" = "yes" ] && [ "$(val usepam)" = "yes" ]; then
-      fix "SSH accepts passwords through its 'keyboard-interactive' login." \
-          "Set 'KbdInteractiveAuthentication no' in /etc/ssh/sshd_config."
+      if [ "$has_keys" -eq 0 ]; then
+        fix "SSH accepts passwords through its 'keyboard-interactive' login." "$nokey_hint"
+      elif [ "$dropins" -eq 1 ]; then
+        fix "SSH accepts passwords through its 'keyboard-interactive' login." \
+            "Set 'KbdInteractiveAuthentication no' in /etc/ssh/sshd_config." \
+            "$(ssh_cmd "KbdInteractiveAuthentication no" 00-audit-no-kbd.conf)" "$ssh_warn"
+      else
+        fix "SSH accepts passwords through its 'keyboard-interactive' login." \
+            "Set 'KbdInteractiveAuthentication no' in /etc/ssh/sshd_config, then restart SSH."
+      fi
     else
       ok
     fi
 
     if [ "$(val permitrootlogin)" = "yes" ]; then
-      fix "SSH allows logging in directly as root." \
-          "Set 'PermitRootLogin no' in /etc/ssh/sshd_config."
+      if [ "$dropins" -eq 1 ]; then
+        fix "SSH allows logging in directly as root." \
+            "Set 'PermitRootLogin no' in /etc/ssh/sshd_config." \
+            "$(ssh_cmd "PermitRootLogin no" 00-audit-no-root.conf)" \
+            "Make sure you can log in as your normal user first. $ssh_warn"
+      else
+        fix "SSH allows logging in directly as root." \
+            "Set 'PermitRootLogin no' in /etc/ssh/sshd_config, then restart SSH."
+      fi
     else
       ok
     fi
@@ -301,7 +478,8 @@ if have sshd && { service_active ssh || service_active sshd; }; then
     if [ "$UFW_ACTIVE" -eq 1 ]; then
       if ufw status 2>/dev/null | grep -Eq "^(${port}(/tcp)?|OpenSSH)[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+Anywhere"; then
         check "SSH (port $port) can be reached by every device on the network." \
-              "Allow it only from the VPN: sudo ufw allow from <VPN subnet> to any port $port, then remove the 'Anywhere' rule."
+              "Allow it only from the VPN, then remove the 'Anywhere' rule (fill in your VPN's subnet):" \
+              "ufw allow from VPN-SUBNET to any port $port proto tcp"$'\n'"ufw delete allow $port/tcp" "" "norun"
       else
         ok
       fi
@@ -321,10 +499,12 @@ if have ss; then
       if (match($0, /users:\(\("[^"]+"/)) name = substr($0, RSTART + 9, RLENGTH - 10)
       if (host ~ /^(127\.|\[::1\]|::1)/) next
       if (name == "docker-proxy" || name == "sshd") next
-      print name "(" port ")"
-    }' | sort -u | paste -sd, - | sed 's/,/, /g')
+      print name " " port
+    }' | sort -u -k1,1 -k2,2n \
+    | awk '{ p[$1] = p[$1] (p[$1] ? ", " : "") $2; c[$1]++ }
+           END { for (n in p) print n " (port" (c[n] > 1 ? "s " : " ") p[n] ")" }' | sort)
   if [ -n "$listening" ]; then
-    check "These programs accept connections from the network: $listening" \
+    check "These programs accept connections from the network:"$'\n'"$(bullets <<<"$listening")" \
           "Make sure each one is needed. Uninstall or stop anything that is not."
   else
     ok
@@ -340,11 +520,10 @@ if [ "$DOCKER" -eq 1 ]; then
           | grep -vE '^(80|443)/tcp$|^51820/udp$' \
           | sed "s|^|$cname |"
       done | sort -u \
-    | awk '{ p[$1] = p[$1] (p[$1] ? " " : "") $2 } END { for (c in p) print c " (" p[c] ")" }' \
-    | sort | paste -sd, - | sed 's/,/, /g')
+    | awk '{ p[$1] = p[$1] (p[$1] ? ", " : "") $2 } END { for (c in p) print c " (" p[c] ")" }' | sort)
   if [ -n "$published" ]; then
-    check "These containers can be reached by the whole network, and Docker skips the firewall for them: $published" \
-          "Put them behind the reverse proxy, or publish them as 127.0.0.1:PORT:PORT."
+    check "These containers can be reached by the whole network, and Docker skips the firewall for them:"$'\n'"$(bullets <<<"$published")" \
+          "Put them behind the reverse proxy, or publish them as 127.0.0.1:PORT:PORT in their compose file."
   else
     ok
   fi
@@ -353,7 +532,7 @@ if [ "$DOCKER" -eq 1 ]; then
     ok
   else
     fix "Nothing tells you when your Docker containers have updates." \
-        "Run Diun (notify-only) so you get a message when an image has a new version."
+        "Run WUD or Diun (notify-only), so you get a message when an image has a new version."
   fi
 fi
 
@@ -408,17 +587,19 @@ else
 fi
 
 # ------------------------------------------------------------------ Accounts
-nopass=$(awk -F: '$2 == "" { print $1 }' /etc/shadow 2>/dev/null | paste -sd, - | sed 's/,/, /g')
+nopass=$(awk -F: '$2 == "" { print $1 }' /etc/shadow 2>/dev/null)
 if [ -n "$nopass" ]; then
-  fix "These accounts have no password: $nopass" \
-      "Set one with 'sudo passwd NAME', or lock the account with 'sudo passwd -l NAME'."
+  pw_cmd=$(awk '{ print "passwd " $0 }' <<<"$nopass")
+  fix "These accounts have no password:"$'\n'"$(bullets <<<"$nopass")" \
+      "Set a password for each one in the system's user settings." \
+      "$pw_cmd" "You will be asked to type each new password twice." "tty"
 else
   ok
 fi
 
-root2=$(awk -F: '$3 == 0 && $1 != "root" { print $1 }' /etc/passwd | paste -sd, - | sed 's/,/, /g')
+root2=$(awk -F: '$3 == 0 && $1 != "root" { print $1 }' /etc/passwd)
 if [ -n "$root2" ]; then
-  fix "These accounts have full root powers but are not 'root': $root2" \
+  fix "These accounts have full root powers but are not 'root':"$'\n'"$(bullets <<<"$root2")" \
       "Find out who created them. Remove them if nobody knows."
 else
   ok
@@ -426,9 +607,9 @@ fi
 
 # --------------------------------------------------------------------- Disks
 full=$(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null \
-  | awk 'NR > 1 && $5 + 0 >= 90 { print $6 " (" $5 ")" }' | paste -sd, - | sed 's/,/, /g')
+  | awk 'NR > 1 && $5 + 0 >= 90 { print $6 " (" $5 " full)" }')
 if [ -n "$full" ]; then
-  check "Nearly full: $full" \
+  check "These disks are nearly full:"$'\n'"$(bullets <<<"$full")" \
         "Free up space. A full disk stops updates and logging."
 else
   ok
@@ -437,10 +618,10 @@ fi
 if have smartctl; then
   failing=""
   for d in $(lsblk -dno NAME 2>/dev/null | grep -E '^(sd|nvme|hd|vd|mmcblk)'); do
-    if smartctl -H "/dev/$d" 2>/dev/null | grep -q 'FAILED'; then failing="$failing /dev/$d"; fi
+    if smartctl -H "/dev/$d" 2>/dev/null | grep -q 'FAILED'; then failing+="/dev/$d"$'\n'; fi
   done
   if [ -n "$failing" ]; then
-    fix "These disks report that they are failing:$failing" \
+    fix "These disks report that they are failing:"$'\n'"$(bullets <<<"${failing%$'\n'}")" \
         "Back up now and replace the disk."
   else
     ok
@@ -449,11 +630,13 @@ if have smartctl; then
     ok
   else
     check "Disk health is not being watched (smartd is off)." \
-          "Run: sudo systemctl enable --now smartmontools"
+          "Switch on the smartmontools service." \
+          "systemctl enable --now smartmontools"
   fi
 else
   check "Disk health tools are not installed." \
-        "Run: sudo apt install smartmontools"
+        "$(install_hint smartmontools)" \
+        "apt -y install smartmontools"
 fi
 
 # ------------------------------------------------------------------- Backups
@@ -587,33 +770,58 @@ if [ -n "$NAS" ]; then
 fi
 
 # -------------------------------------------------------------------- Report
+# Number findings within their section, in the order they were found.
+I_NUM=()
+nf=0; nc=0
+for i in "${!I_LEVEL[@]}"; do
+  if [ "${I_LEVEL[$i]}" = "fix" ]; then nf=$((nf + 1)); I_NUM[i]=$nf; else nc=$((nc + 1)); I_NUM[i]=$nc; fi
+done
+
+# How a command is shown to copy and paste: with sudo, and wrapped in
+# sh -c when it uses redirection or chaining.
+show_cmd() {
+  case "$1" in
+    *'>'*|*'|'*|*'&'*|*';'*) printf "sudo sh -c '%s'" "$1" ;;
+    *) printf 'sudo %s' "$1" ;;
+  esac
+}
+
+print_item() {   # $1 index
+  local i="$1" line
+  printf ' %2d. %s\n' "${I_NUM[$i]}" "${I_TEXT[$i]%%$'\n'*}"
+  if [[ "${I_TEXT[$i]}" == *$'\n'* ]]; then
+    while IFS= read -r line; do printf '       %s\n' "$line"; done <<<"${I_TEXT[$i]#*$'\n'}"
+  fi
+  printf '     -> %s\n' "${I_HINT[$i]}"
+  if [ -n "${I_CMD[$i]}" ]; then
+    if [[ " ${I_FLAGS[$i]} " == *" norun "* ]]; then
+      printf '     In a terminal:\n'
+    else
+      printf '     Or in a terminal:\n'
+    fi
+    while IFS= read -r line; do printf '       %s%s%s\n' "$C_CMD" "$(show_cmd "$line")" "$C_RST"; done <<<"${I_CMD[$i]}"
+  fi
+}
+
+C_CMD=""; C_RST=""
 report() {
-  local r="$1" y="$2" g="$3" b="$4" n="$5" i item text hint d
+  local r="$1" y="$2" g="$3" b="$4" n="$5" i d
+  C_CMD="${6:-}"; C_RST="$n"
   echo
   echo "${b}Security audit: $(hostname), $(date '+%Y-%m-%d %H:%M')${n}"
+  echo "System: $OS_PRETTY (kernel $(uname -r))"
   [ -n "$NAS" ] && echo "NAS checked: $NAS"
   for d in ${DEVICES[@]+"${DEVICES[@]}"}; do echo "Also checked: ${d#*|} ${d%%|*}"; done
   echo
 
-  if [ "${#FIXES[@]}" -gt 0 ]; then
-    echo "${r}${b}MUST FIX (${#FIXES[@]})${n}"
-    i=1
-    for item in "${FIXES[@]}"; do
-      text="${item%%|*}"; hint="${item#*|}"
-      printf ' %2d. %s\n     -> %s\n' "$i" "$text" "$hint"
-      i=$((i + 1))
-    done
+  if [ "$nf" -gt 0 ]; then
+    echo "${r}${b}MUST FIX ($nf)${n}"
+    for i in "${!I_LEVEL[@]}"; do [ "${I_LEVEL[$i]}" = "fix" ] && print_item "$i"; done
     echo
   fi
-
-  if [ "${#CHECKS[@]}" -gt 0 ]; then
-    echo "${y}${b}WORTH A LOOK (${#CHECKS[@]})${n}"
-    i=1
-    for item in "${CHECKS[@]}"; do
-      text="${item%%|*}"; hint="${item#*|}"
-      printf ' %2d. %s\n     -> %s\n' "$i" "$text" "$hint"
-      i=$((i + 1))
-    done
+  if [ "$nc" -gt 0 ]; then
+    echo "${y}${b}WORTH A LOOK ($nc)${n}"
+    for i in "${!I_LEVEL[@]}"; do [ "${I_LEVEL[$i]}" = "check" ] && print_item "$i"; done
     echo
   fi
 
@@ -631,12 +839,14 @@ report() {
   echo " - 2FA on every service, internal ones too: DSM, router, every admin page."
   if [ "${#MISSING_TOOLS[@]}" -gt 0 ]; then
     echo
-    echo "For a few extra checks: sudo apt install $(printf '%s\n' "${MISSING_TOOLS[@]}" | sort -u | paste -sd' ' -)"
+    echo "For a few extra checks: ${C_CMD}$(show_cmd "apt -y install $(printf '%s\n' "${MISSING_TOOLS[@]}" | sort -u | paste -sd' ' -)")${C_RST}"
   fi
 }
 
+BLUE=""
 if [ -t 1 ]; then
-  report $'\e[31m' $'\e[33m' $'\e[32m' $'\e[1m' $'\e[0m'
+  BLUE=$'\e[94m'
+  report $'\e[31m' $'\e[33m' $'\e[32m' $'\e[1m' $'\e[0m' "$BLUE"
 else
   report "" "" "" "" ""
 fi
@@ -652,4 +862,97 @@ if report "" "" "" "" "" >"$out" 2>/dev/null; then
   echo "A copy of this report is saved in: $out"
 fi
 
-[ "${#FIXES[@]}" -eq 0 ]
+# ----------------------------------------------------------------- Fix now
+# Offer to run the commands, one finding at a time, only when someone is
+# at the keyboard. The restart always comes last.
+runnable=()
+for pass in first last; do
+  for i in "${!I_LEVEL[@]}"; do
+    [ -n "${I_CMD[$i]}" ] || continue
+    [[ " ${I_FLAGS[$i]} " == *" norun "* ]] && continue
+    is_last=0; [[ " ${I_FLAGS[$i]} " == *" last "* ]] && is_last=1
+    if { [ "$pass" = "first" ] && [ "$is_last" -eq 0 ]; } || { [ "$pass" = "last" ] && [ "$is_last" -eq 1 ]; }; then
+      runnable+=("$i")
+    fi
+  done
+done
+if [ "${#MISSING_TOOLS[@]}" -gt 0 ]; then
+  add extra "Install tools for a few extra checks (router UPnP, SMB1)." "" \
+      "apt -y install $(printf '%s\n' "${MISSING_TOOLS[@]}" | sort -u | paste -sd' ' -)"
+  last_i=$(( ${#I_LEVEL[@]} - 1 )); I_NUM[last_i]=""
+  # Before the restart, if there is one.
+  if [ "${#runnable[@]}" -gt 0 ] && [[ " ${I_FLAGS[${runnable[-1]}]} " == *" last "* ]]; then
+    runnable=( "${runnable[@]:0:${#runnable[@]}-1}" "$last_i" "${runnable[-1]}" )
+  else
+    runnable+=("$last_i")
+  fi
+fi
+
+if [ "${#runnable[@]}" -gt 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  B=$'\e[1m'; N=$'\e[0m'
+  echo
+  echo "${B}FIX NOW${N}"
+  echo "${#runnable[@]} of these can be fixed from here. You will see each command first."
+  echo "Type y and Enter to run it, or just press Enter to skip it."
+  [ "$OVER_SSH" -eq 1 ] && echo "You are connected over SSH, so some fixes need you to type 'yes' in full."
+
+  # Quiet, safe package installs: no questions, keep existing config files,
+  # and skip needrestart (its default restarts services, Docker included).
+  aptconf=$(mktemp)
+  printf 'Dpkg::Options { "--force-confdef"; "--force-confold"; };\n' >"$aptconf"
+  export APT_CONFIG="$aptconf" DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
+
+  done_n=0; skip_n=0; fail_n=0; ran_log=""
+  for i in "${runnable[@]}"; do
+    case "${I_LEVEL[$i]}" in
+      fix)   label="MUST FIX ${I_NUM[$i]}" ;;
+      check) label="WORTH A LOOK ${I_NUM[$i]}" ;;
+      *)     label="EXTRA" ;;
+    esac
+    echo
+    echo "${B}[$label] ${I_TEXT[$i]%%$'\n'*}${N}"
+    [ -n "${I_WARN[$i]}" ] && echo "  Note: ${I_WARN[$i]}"
+    echo "  Will run:"
+    while IFS= read -r line; do echo "    ${BLUE}$(show_cmd "$line")${N}"; done <<<"${I_CMD[$i]}"
+    if [ "$OVER_SSH" -eq 1 ] && [ -n "${I_WARN[$i]}" ]; then
+      read -r -p "  Type yes to run it, or press Enter to skip: " reply </dev/tty
+      [ "$reply" = "yes" ] || reply=""
+    else
+      read -r -p "  Run it now? [y/N] " reply </dev/tty
+    fi
+    case "$reply" in
+      y|Y|yes|Yes|YES) ;;
+      *) echo "  Skipped."; skip_n=$((skip_n + 1)); continue ;;
+    esac
+    ok_run=1
+    # Only commands that need typing (passwd) get the keyboard.
+    input=/dev/null
+    [[ " ${I_FLAGS[$i]} " == *" tty "* ]] && input=/dev/tty
+    while IFS= read -r line; do
+      echo "  > ${BLUE}$(show_cmd "$line")${N}"
+      if ! bash -c "$line" <"$input"; then ok_run=0; break; fi
+    done <<<"${I_CMD[$i]}"
+    if [ "$ok_run" -eq 1 ]; then
+      echo "  Done."; done_n=$((done_n + 1)); ran_log+=" - done: ${I_TEXT[$i]%%$'\n'*}"$'\n'
+    else
+      echo "  That did not work (see the messages above). The rest of this fix was skipped."
+      fail_n=$((fail_n + 1)); ran_log+=" - FAILED: ${I_TEXT[$i]%%$'\n'*}"$'\n'
+    fi
+  done
+  rm -f "$aptconf"
+
+  echo
+  echo "Fixed: $done_n. Skipped: $skip_n. Did not work: $fail_n."
+  if [ -n "$ran_log" ] && [ -w "$out" ]; then
+    { echo; echo "FIXES RUN ($(date '+%H:%M'))"; printf '%s' "$ran_log"; } >>"$out"
+  fi
+  if [ "$done_n" -gt 0 ]; then
+    read -r -p "Check again now to confirm? [Y/n] " reply </dev/tty
+    case "$reply" in
+      n|N|no|No|NO) ;;
+      *) exec env AUDIT_RERUN=1 AUDIT_NAS="$NAS" AUDIT_DEVICES="${DEVICES[*]+"${DEVICES[*]}"}" bash "$0" ;;
+    esac
+  fi
+fi
+
+[ "$nf" -eq 0 ]

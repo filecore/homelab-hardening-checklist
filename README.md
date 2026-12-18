@@ -59,7 +59,7 @@ Some items can only be checked by hand. The report lists those at the end, and t
 - **SSH**:
   - Key-based auth only: `PasswordAuthentication no` and `PermitRootLogin no`
   - Reachable only from the VPN subnet
-- **VPN**: WireGuard (wg-easy) or Tailscale. This is the only way in for admin.
+- **VPN**: good ol' WireGuard (I use wg-easy) or Headscale/Tailscale, Netbird etc. This is the only way in for admin.
 - **Exposure**:
   - Only essential services are public, through the reverse proxy with TLS.
   - Everything else sits behind the VPN or an auth layer (I use TinyAuth + PocketID, the latter using a mix of user/pass/2FA or passkeys)

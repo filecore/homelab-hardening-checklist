@@ -2,7 +2,7 @@
 
 The absolute basics for a small homelab: an older Synology NAS and a mini PC running Linux Mint
 
-## 0. First: find out what is exposed
+## First: what is already exposed?
 
 - Log into the router and list every port forward. Write them down or screenshot them before changing anything.
 - Check what the internet can see: look up the public IP on shodan.io, or test from a phone on mobile data.

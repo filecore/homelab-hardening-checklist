@@ -321,8 +321,14 @@ if systemctl is-enabled --quiet mintupdate-automation-upgrade.timer 2>/dev/null 
    || [ -e /var/lib/linuxmint/mintupdate-automatic-upgrades.enabled ]; then
   auto=1
 fi
+# The effective value (the last apt.conf.d file wins). Valid "on" values are
+# "always", a number of days above 0, or an interval such as "12h" or "1d".
+uu_val=""
+eval "$(apt-config shell uu_val APT::Periodic::Unattended-Upgrade 2>/dev/null)"
+uu_timer=$(systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null)
 if pkg_installed unattended-upgrades \
-   && apt-config dump 2>/dev/null | grep -q 'APT::Periodic::Unattended-Upgrade "1"'; then
+   && [[ "$uu_val" == always || "$uu_val" =~ ^0*[1-9][0-9]*[smhd]?$ ]] \
+   && [ "$uu_timer" != disabled ] && [ "$uu_timer" != masked ]; then
   auto=1
 fi
 if [ "$auto" -eq 1 ]; then
@@ -798,6 +804,9 @@ print_item() {   # $1 index
       printf '     In a terminal:\n'
     else
       printf '     Or in a terminal:\n'
+    fi
+    if [[ "${I_CMD[$i]}" == *$'\n'* ]]; then
+      printf '     (paste one line at a time and wait for each to finish)\n'
     fi
     while IFS= read -r line; do printf '       %s%s%s\n' "$C_CMD" "$(show_cmd "$line")" "$C_RST"; done <<<"${I_CMD[$i]}"
   fi
